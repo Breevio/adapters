@@ -215,6 +215,12 @@ RUN command -v sii-bridge && python3 -c 'from sii_agent_sdk.session_state import
         if agent == "codex":
             runtime += """RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
 """
+        if agent == "claude-code":
+            # Require a working kernel sandbox before offering sandboxed Bash.
+            # No broad Bash allow rules and no unsandboxed fallback.
+            runtime += """RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap socat ripgrep && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /etc/claude-code && printf '%s' '{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}' > /etc/claude-code/managed-settings.json
+"""
         return tools + base + runtime
 
     @staticmethod

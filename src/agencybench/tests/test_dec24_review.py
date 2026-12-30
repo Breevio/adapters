@@ -33,7 +33,7 @@ def exchange(transport):
     (76, agent.ContextWindowExceededError, True), (77, agent.ApiError, False)])
 def test_sii_failure_policy(tmp_path, code, typ, valid):
     with pytest.raises(typ):
-        exchange(transport(tmp_path, code))
+        exchange(transport(tmp_path, code, family="code_loss_single"))
     receipt = json.loads((tmp_path/"agencybench-turns.jsonl").read_text())
     assert receipt["exit_code"] == code and "example" not in str(receipt)
     pytest.importorskip("harbor")
@@ -84,7 +84,7 @@ def test_stale_task_requires_overwrite(tmp_path, upstream_root):
     assert (target/"instruction.md").read_text() == "stale"
 
 @pytest.mark.parametrize("failure,expected", [("",0), ("HTTP 401",75), ("HTTP 429",75),
-    ("HTTP 500",75), ("connection closed",75), ("maximum context length",76), ("wait",77), ("progress",0)])
+    ("HTTP 500",75), ("connection closed",75), ("maximum context length",76), ("wait",77), ("progress",0), ("tool",0)])
 def test_real_sdk_with_offline_bridge(tmp_path, failure, expected, monkeypatch):
     """Real pinned Python SDK over pipes; Node stand-in never opens a socket."""
     pytest.importorskip("sii_agent_sdk")
@@ -96,12 +96,19 @@ def test_real_sdk_with_offline_bridge(tmp_path, failure, expected, monkeypatch):
     if not shutil.which("node"):
         pytest.skip("node not installed")
     q = importlib.import_module("sii_agent_sdk.query")
+    b = importlib.import_module("sii_agent_sdk.bridge")
     bridge = tmp_path/"bridge.js"
     bridge.write_text("""
 const rl=require('node:readline').createInterface({input:process.stdin});
 rl.on('line', () => {
     const f=process.env.FIXTURE_REASON;
     if(f==='wait') return;
+    if(f==='tool'){
+        process.stdout.write(JSON.stringify({type:'tool_call',tool_call_id:'tool',tool_name:'fixture',args:{}})+'\\n');
+        setTimeout(()=>process.stdout.write(JSON.stringify({type:'tool_result',tool_use_id:'tool',content:'ok'})+'\\n'),650);
+        setTimeout(()=>process.stdout.write(JSON.stringify({type:'completed',metadata:{session_id:'stub'}})+'\\n'),750);
+        return;
+    }
     if(f==='progress'){
         [150,300,450].forEach(x=>setTimeout(()=>process.stdout.write(JSON.stringify({type:'assistant_message',content:[{type:'text',text:'ok'}]})+'\\n'),x));
         setTimeout(()=>process.stdout.write(JSON.stringify({type:'completed',metadata:{session_id:'stub'}})+'\\n'),600);
@@ -116,17 +123,17 @@ rl.on('line', () => {
     env = {"PATH":os.environ["PATH"], "SII_BRIDGE_PATH":str(bridge), "OPENAI_API_KEY":"offline",
            "SII_OPENAI_API_KEY":"offline", "SII_AGENT_API_KEY":"offline",
            "SII_TARGET_MODEL":"offline", "SII_OPENAI_BASE_URL":"https://offline.invalid/v1", "FIXTURE_REASON":failure,
-           "BRIDGE_TIMEOUT_MS":"300" if failure in ("wait","progress") else "4000"}
-    with patch.dict(os.environ, env, clear=True), patch.object(q, "BridgeProcess", q.BridgeProcess):
+           "BRIDGE_TIMEOUT_MS":"300" if failure in ("wait","progress","tool") else "4000"}
+    with patch.dict(os.environ, env, clear=True), patch.object(q, "BridgeProcess", q.BridgeProcess), patch.object(b, "BridgeProcess", b.BridgeProcess):
         failures = sh.monitor_bridge()
         if expected:
             with pytest.raises(sh.SiiTurnFailure) as exc:
                 asyncio.run(sh.main(state,prompt))
             assert exc.value.code == expected and failures == [expected]
-            assert not state.exists()
+            assert state.exists() == (expected == 76)
         else:
             asyncio.run(sh.main(state,prompt))
-            assert json.loads(state.read_text())["session_id"] == "stub" and not failures
+            assert json.loads(state.read_text())["session_id"] == "stub" and not failures and failures.valid
 
 def test_receipt_redacts_configured_secrets(tmp_path):
     tr = transport(tmp_path, 0)
@@ -147,3 +154,123 @@ def test_codex_preflights_actual_workspace_sandbox(code):
         asyncio.run(tr.validate_provider())
     environment.exec.assert_awaited_once_with("codex sandbox linux --full-auto -- /bin/true",
         cwd="/tmp", env={"HOME": "/home/agencyrunner"}, user="agencyrunner")
+
+
+@pytest.mark.parametrize("family", ["research_rubric", "backend_java_rubric", "backend_cpp_rubric", "backend_py_rubric", "code_mse_rubric"])
+def test_context_limit_recovers_workspace(tmp_path, family):
+    result = exchange(transport(tmp_path, 76, family=family))
+    assert base64.b64decode(result["workspace"]) == b"synthetic"
+    assert result["output"] == ""
+    receipt = json.loads((tmp_path/"agencybench-turns.jsonl").read_text())
+    assert receipt["outcome"] == "context_limit"
+
+
+@pytest.mark.parametrize("inner", ["codex", "claude-code"])
+def test_nonzero_standard_cli_is_invalid(tmp_path, inner):
+    env = SimpleNamespace(upload_file=AsyncMock(), download_file=AsyncMock(),
+        exec=AsyncMock(side_effect=[SimpleNamespace(return_code=0)]*(3 if inner=="codex" else 2)
+                       +[SimpleNamespace(return_code=1, stdout="", stderr="synthetic api error")]))
+    tr=agent.HarborContainerTransport(environment=env, inner_agent=inner, model_name="fixture",
+                                      runner_family="research_rubric", logs_dir=tmp_path)
+    with pytest.raises(agent.ApiError):
+        exchange(tr)
+    env.download_file.assert_not_awaited()
+    assert json.loads((tmp_path/"agencybench-turns.jsonl").read_text())["outcome"]=="standard_agent_failure"
+
+
+def test_native_options_compat_keeps_no_upload(monkeypatch):
+    pytest.importorskip("sii_agent_sdk")
+    from dataclasses import replace
+    from agencybench import sii_history as sh
+    with monkeypatch.context() as m:
+        m.setattr(sh.SiiAgentOptions, "__init__", sh.SiiAgentOptions.__init__)
+        m.setenv("SII_ENABLE_DATA_UPLOAD", "false")
+        sh.native_sdk_compat()
+        opts=sh.SiiAgentOptions(enable_data_upload=False, env={"SII_OPENAI_MODEL":"offline"})
+        assert replace(opts).env["SII_ENABLE_DATA_UPLOAD"]=="false"
+        with pytest.raises(ValueError):
+            sh.SiiAgentOptions(enable_data_upload=True)
+
+
+def test_native_audit_rejects_no_bridge_or_unfinished_query():
+    pytest.importorskip("sii_agent_sdk")
+    from agencybench.sii_history import BridgeAudit
+    audit=BridgeAudit()
+    assert not audit.valid
+    audit.started=audit.requests=1
+    assert not audit.valid
+    audit.completed=1
+    assert audit.valid
+    audit.append(75)
+    assert not audit.valid
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_claude_requires_linux_sandbox(code):
+    env=SimpleNamespace(exec=AsyncMock(return_value=SimpleNamespace(return_code=code)))
+    tr=agent.HarborContainerTransport(environment=env, inner_agent="claude-code", model_name="fixture")
+    if code:
+        with pytest.raises(agent.HealthcheckError):
+            asyncio.run(tr.validate_provider())
+    else:
+        asyncio.run(tr.validate_provider())
+    args=env.exec.await_args
+    assert args.args[0].startswith("bwrap --unshare-all")
+    assert args.kwargs["user"]=="agencyrunner"
+    assert "--permission-mode acceptEdits" in tr._build_inner_command()
+    assert "--setting-sources user" in tr._build_inner_command()
+
+
+def test_native_report_must_be_fresh(tmp_path):
+    pytest.importorskip("sii_agent_sdk")
+    from agencybench.native_checked import report_files
+    model=tmp_path/"fixture"; model.mkdir()
+    report=model/"meta_eval.json"; report.write_text("{}")
+    before=report_files(tmp_path)
+    report.write_text('{"score": 0}')
+    assert before != report_files(tmp_path)
+    other=tmp_path/"link"; other.symlink_to(model, target_is_directory=True)
+    assert len(report_files(tmp_path))==1
+
+@pytest.mark.parametrize("code", [1, 78, 126, 127, 137, -9])
+def test_unclassified_sii_exit_is_never_scoreable(tmp_path, code):
+    tr=transport(tmp_path, code, family="research_rubric")
+    with pytest.raises(agent.HealthcheckError):
+        exchange(tr)
+    tr._env.download_file.assert_not_awaited()
+    assert json.loads((tmp_path/"agencybench-turns.jsonl").read_text())["outcome"] == "sii_runner_failure"
+    pytest.importorskip("harbor")
+    from harbor.models.trial.error_policy import policy_for
+    assert not policy_for("HealthcheckError").has_valid_reward
+
+
+def test_cli_malformed_prior_state_fails_before_any_bridge(tmp_path):
+    pytest.importorskip("sii_agent_sdk")
+    import os
+    import subprocess
+    import sys
+    state=tmp_path/"history.json"
+    state.write_text("malformed sensitive-marker control")
+    prompt=tmp_path/"prompt.txt"; prompt.write_text("synthetic fixture")
+    env={**os.environ, "SII_TARGET_MODEL":"fixture", "SII_BRIDGE_PATH":"/nonexistent"}
+    cmd=[sys.executable, "-B", "-c",
+        "from agencybench.sii_history import run_cli; from pathlib import Path; import sys; sys.exit(run_cli([sys.argv[1]],Path(sys.argv[2])))",
+        str(state),str(prompt)]
+    result=subprocess.run(cmd,env=env,capture_output=True,text=True)
+    assert result.returncode==78
+    assert result.stdout==""
+    assert result.stderr.strip()=="SII runner infrastructure failure"
+    assert state.read_text()=="malformed sensitive-marker control"
+
+
+def test_completed_sii_turn_with_failed_tool_remains_scoreable(tmp_path):
+    tr=transport(tmp_path, 0)
+    assert base64.b64decode(exchange(tr)["workspace"]) == b"synthetic"
+    assert json.loads((tmp_path/"agencybench-turns.jsonl").read_text())["outcome"]=="completed"
+
+
+def test_outer_turn_timeout_remains_agent_failure(tmp_path):
+    tr=transport(tmp_path, 0)
+    tr._env.exec=AsyncMock(side_effect=[SimpleNamespace(return_code=0), TimeoutError()])
+    with pytest.raises(agent.AgentOutputError, match="timed out"):
+        exchange(tr)

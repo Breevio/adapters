@@ -160,6 +160,15 @@ class HarborContainerTransport:
                     "do not count this trial as a model result."
                 )
 
+        elif self._inner_agent == "claude-code":
+            # 2.0.76 lacks failIfUnavailable. Fail closed unless bubblewrap can
+            # start here with normal Docker isolation and the unprivileged user.
+            await self.checked(
+                "bwrap --unshare-all --die-with-parent --ro-bind / / "
+                "--dev /dev --proc /proc --tmpfs /tmp /bin/true",
+                cwd="/tmp", user="agencyrunner", env={"HOME": "/home/agencyrunner"},
+            )
+
     async def exchange(self, *, subtask, attempt, prompt, workspace_notice, workspace):
         await self.upload_archive(workspace, "/workspace")
         with tempfile.TemporaryDirectory() as temp:
@@ -178,19 +187,32 @@ class HarborContainerTransport:
             except TimeoutError as exc:
                 raise AgentOutputError(f"{self._inner_agent} timed out on {subtask}") from exc
             code = response.return_code
+            outcome = "empty_reply" if code else "completed"
             if self._inner_agent == "sii" and code in (75, 76, 77):
                 outcome = {75: "provider_failure", 76: "context_limit", 77: "bridge_timeout"}[code]
-                self._record(subtask, attempt, code, outcome)
-                if code == 76:
+                if code in (75, 77):
+                    self._record(subtask, attempt, code, outcome)
+                    raise ApiError(f"SII {outcome} on {subtask}")
+                if not self._continues:
+                    self._record(subtask, attempt, code, outcome)
                     raise ContextWindowExceededError("SII context limit exceeded")
-                raise ApiError(f"SII {outcome} on {subtask}")
+                # Same as the six upstream runners: grade any files the turn
+                # already wrote and continue on an empty response, not a trial abort.
+            if code and code != 76 and self._inner_agent == "sii":
+                self._record(subtask, attempt, code, "sii_runner_failure")
+                raise HealthcheckError(f"SII runner failed with exit status {code}")
             if code in (126, 127):
                 self._record(subtask, attempt, code, "launch_failure")
                 raise HealthcheckError(f"{self._inner_agent} command could not start ({code})")
+            if code and self._inner_agent in ("codex", "claude-code"):
+                self._record(subtask, attempt, code, "standard_agent_failure")
+                # Without a classified protocol receipt no model reward can be
+                # attributed to a CLI exit failure (API/auth/launch/stderr).
+                raise ApiError(f"{self._inner_agent} failed with exit status {code}")
             if code and not self._continues:
                 self._record(subtask, attempt, code, "agent_exit")
                 raise AgentOutputError(f"{self._inner_agent} exited with status {code}")
-            self._record(subtask, attempt, code, "empty_reply" if code else "completed",
+            self._record(subtask, attempt, code, outcome,
                          "" if code else getattr(response, "stdout", "") or "")
             packed = await self._env.exec(
                 "rm -f /tmp/.agencybench_prompt.txt && "
@@ -213,7 +235,7 @@ class HarborContainerTransport:
         if self._inner_agent == "fixture":
             return self._fixture_cmd or "true"
         if self._inner_agent == "claude-code":
-            return f'claude -p "$(cat /tmp/.agencybench_prompt.txt)" --model {model} --permission-mode acceptEdits'
+            return f'claude -p "$(cat /tmp/.agencybench_prompt.txt)" --model {model} --permission-mode acceptEdits --setting-sources user'
         if self._inner_agent == "codex":
             return f'codex exec --model {model} --full-auto "$(cat /tmp/.agencybench_prompt.txt)"'
         if self._inner_agent == "sii":
