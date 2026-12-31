@@ -30,7 +30,7 @@ def exchange(transport):
 
 
 @pytest.mark.parametrize("code,typ,valid", [(75, agent.ApiError, False),
-    (76, agent.ContextWindowExceededError, True), (77, agent.ApiError, False)])
+    (77, agent.ApiError, False)])
 def test_sii_failure_policy(tmp_path, code, typ, valid):
     with pytest.raises(typ):
         exchange(transport(tmp_path, code, family="code_loss_single"))
@@ -84,7 +84,7 @@ def test_stale_task_requires_overwrite(tmp_path, upstream_root):
     assert (target/"instruction.md").read_text() == "stale"
 
 @pytest.mark.parametrize("failure,expected", [("",0), ("HTTP 401",75), ("HTTP 429",75),
-    ("HTTP 500",75), ("connection closed",75), ("maximum context length",76), ("wait",77), ("progress",0), ("tool",0)])
+    ("HTTP 500",75), ("connection closed",75), ("maximum context length",76), ("wait",77), ("progress",0), ("tool",0), ("tool_error",0), ("bridge_exit",78)])
 def test_real_sdk_with_offline_bridge(tmp_path, failure, expected, monkeypatch):
     """Real pinned Python SDK over pipes; Node stand-in never opens a socket."""
     pytest.importorskip("sii_agent_sdk")
@@ -103,15 +103,16 @@ const rl=require('node:readline').createInterface({input:process.stdin});
 rl.on('line', () => {
     const f=process.env.FIXTURE_REASON;
     if(f==='wait') return;
-    if(f==='tool'){
+    if(f==='bridge_exit') process.exit(1);
+    if(f==='tool' || f==='tool_error'){
         process.stdout.write(JSON.stringify({type:'tool_call',tool_call_id:'tool',tool_name:'fixture',args:{}})+'\\n');
-        setTimeout(()=>process.stdout.write(JSON.stringify({type:'tool_result',tool_use_id:'tool',content:'ok'})+'\\n'),650);
-        setTimeout(()=>process.stdout.write(JSON.stringify({type:'completed',metadata:{session_id:'stub'}})+'\\n'),750);
+        setTimeout(()=>process.stdout.write(JSON.stringify({type:'tool_result',tool_use_id:'tool',content:'ok',is_error:f==='tool_error'})+'\\n'),1400);
+        setTimeout(()=>process.stdout.write(JSON.stringify({type:'completed',metadata:{session_id:'stub'}})+'\\n'),1600);
         return;
     }
     if(f==='progress'){
-        [150,300,450].forEach(x=>setTimeout(()=>process.stdout.write(JSON.stringify({type:'assistant_message',content:[{type:'text',text:'ok'}]})+'\\n'),x));
-        setTimeout(()=>process.stdout.write(JSON.stringify({type:'completed',metadata:{session_id:'stub'}})+'\\n'),600);
+        [0,1000,2000,3000,4000,5000,6000].forEach(x=>setTimeout(()=>process.stdout.write(JSON.stringify({type:'assistant_message',content:[{type:'text',text:'ok'}]})+'\\n'),x));
+        setTimeout(()=>process.stdout.write(JSON.stringify({type:'completed',metadata:{session_id:'stub'}})+'\\n'),7000);
         return;
     }
     if(f) process.stderr.write('[AgentService] Turn 1 failed: '+f+'\\n');
@@ -123,16 +124,16 @@ rl.on('line', () => {
     env = {"PATH":os.environ["PATH"], "SII_BRIDGE_PATH":str(bridge), "OPENAI_API_KEY":"offline",
            "SII_OPENAI_API_KEY":"offline", "SII_AGENT_API_KEY":"offline",
            "SII_TARGET_MODEL":"offline", "SII_OPENAI_BASE_URL":"https://offline.invalid/v1", "FIXTURE_REASON":failure,
-           "BRIDGE_TIMEOUT_MS":"300" if failure in ("wait","progress","tool") else "4000"}
+           "BRIDGE_TIMEOUT_MS":"5000" if failure=="progress" else "1000" if failure in ("wait","tool","tool_error") else "4000"}
     with patch.dict(os.environ, env, clear=True), patch.object(q, "BridgeProcess", q.BridgeProcess), patch.object(b, "BridgeProcess", b.BridgeProcess):
         failures = sh.monitor_bridge()
         if expected:
             with pytest.raises(sh.SiiTurnFailure) as exc:
-                asyncio.run(sh.main(state,prompt))
+                asyncio.run(sh.main(state,prompt,audit=failures))
             assert exc.value.code == expected and failures == [expected]
             assert state.exists() == (expected == 76)
         else:
-            asyncio.run(sh.main(state,prompt))
+            asyncio.run(sh.main(state,prompt,audit=failures))
             assert json.loads(state.read_text())["session_id"] == "stub" and not failures and failures.valid
 
 def test_receipt_redacts_configured_secrets(tmp_path):
@@ -156,7 +157,7 @@ def test_codex_preflights_actual_workspace_sandbox(code):
         cwd="/tmp", env={"HOME": "/home/agencyrunner"}, user="agencyrunner")
 
 
-@pytest.mark.parametrize("family", ["research_rubric", "backend_java_rubric", "backend_cpp_rubric", "backend_py_rubric", "code_mse_rubric"])
+@pytest.mark.parametrize("family", ["research_rubric", "backend_java_rubric", "backend_cpp_rubric", "backend_py_rubric", "code_mse_rubric", "code_loss_single", "mcp_filesystem"])
 def test_context_limit_recovers_workspace(tmp_path, family):
     result = exchange(transport(tmp_path, 76, family=family))
     assert base64.b64decode(result["workspace"]) == b"synthetic"
@@ -274,3 +275,91 @@ def test_outer_turn_timeout_remains_agent_failure(tmp_path):
     tr._env.exec=AsyncMock(side_effect=[SimpleNamespace(return_code=0), TimeoutError()])
     with pytest.raises(agent.AgentOutputError, match="timed out"):
         exchange(tr)
+
+def test_sii_venv_inherits_declared_scientific_runtime(upstream_root, tmp_path):
+    from agencybench.adapter import AgencyBenchAdapter
+    task, = AgencyBenchAdapter(tmp_path, upstream_dir=upstream_root,
+        task_ids=["agencybench-code-scenario-01"], split="implemented", inner_agent="sii").run()
+    dockerfile=(task/"environment/Dockerfile").read_text()
+    assert "python3 -m venv --system-site-packages /opt/agency-sii" in dockerfile
+    assert dockerfile.index("numpy==") < dockerfile.index("--system-site-packages")
+
+
+def test_verifier_removes_only_its_temporary_sdk_stubs(tmp_path, monkeypatch):
+    import sys
+    import builtins
+    from agencybench import verifier
+    # Simulate an environment with no SDK, even on machines with one installed.
+    with monkeypatch.context() as m:
+        for name in list(sys.modules):
+            if name == "sii_agent_sdk" or name.startswith("sii_agent_sdk."):
+                m.delitem(sys.modules, name)
+        old_import=builtins.__import__
+        def without_sdk(name,*args,**kwargs):
+            if name=="sii_agent_sdk" and name not in sys.modules:
+                raise ImportError("fixture missing SDK")
+            return old_import(name,*args,**kwargs)
+        m.setattr(builtins,"__import__",without_sdk)
+        script=tmp_path/"fake_eval.py"
+        script.write_text("from sii_agent_sdk import SiiAgentOptions\n")
+        mod=verifier.load_upstream_module(script,"fixture_stub_eval")
+        assert mod.SiiAgentOptions
+        assert "sii_agent_sdk" not in sys.modules
+        assert "sii_agent_sdk.query" not in sys.modules
+        script.write_text("from sii_agent_sdk import SiiAgentOptions\nraise RuntimeError('fixture')\n")
+        with pytest.raises(RuntimeError,match="fixture"):
+            verifier.load_upstream_module(script,"fixture_stub_error")
+        assert "sii_agent_sdk" not in sys.modules
+
+
+def test_context_limit_first_completion_metadata_reaches_retry(tmp_path, capsys):
+    pytest.importorskip("sii_agent_sdk")
+    import importlib
+    import os
+    import shutil
+    from unittest.mock import patch
+    from agencybench import sii_history as sh
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    q = importlib.import_module("sii_agent_sdk.query")
+    b = importlib.import_module("sii_agent_sdk.bridge")
+    bridge = tmp_path / "bridge.js"
+    bridge.write_text(r"""
+const rl=require('node:readline').createInterface({input:process.stdin});
+const fs=require('node:fs');
+rl.on('line', (line) => {
+ const req=JSON.parse(line).params;
+ fs.appendFileSync(process.env.FIXTURE_REQUESTS, JSON.stringify(req)+'\n');
+ if(req.prompt==='first'){
+   process.stdout.write(JSON.stringify({type:'assistant_message',content:[{type:'text',text:'synthetic partial'}]})+'\n');
+   process.stderr.write('[AgentService] Turn 1 failed: maximum context length\n');
+   process.stdout.write(JSON.stringify({type:'completed',metadata:{session_id:'first-context-session',environment_context:{cwd:'synthetic'}}})+'\n');
+ } else {
+   process.stdout.write(JSON.stringify({type:'assistant_message',content:[{type:'text',text:'recovery'}]})+'\n');
+   process.stdout.write(JSON.stringify({type:'completed',metadata:{session_id:'first-context-session',environment_context:{cwd:'synthetic'}}})+'\n');
+ }
+});
+""")
+    prompts, state, requests = tmp_path/"prompt", tmp_path/"state", tmp_path/"requests"
+    env = {"PATH":os.environ["PATH"], "SII_BRIDGE_PATH":str(bridge), "OPENAI_API_KEY":"offline",
+           "SII_OPENAI_API_KEY":"offline", "SII_TARGET_MODEL":"offline",
+           "SII_OPENAI_BASE_URL":"https://offline.invalid/v1", "FIXTURE_REQUESTS":str(requests),
+           "BRIDGE_TIMEOUT_MS":"5000"}
+    with patch.dict(os.environ, env, clear=True), patch.object(q, "BridgeProcess", q.BridgeProcess), patch.object(b, "BridgeProcess", b.BridgeProcess):
+        audit=sh.monitor_bridge()
+        prompts.write_text("first")
+        with pytest.raises(sh.SiiTurnFailure) as exc:
+            asyncio.run(sh.main(state,prompts,audit=audit))
+        assert exc.value.code==76 and audit.valid
+        first=json.loads(state.read_text())
+        assert first["session_id"]=="first-context-session"
+        assert first["environment_context"]=={"cwd":"synthetic"}
+        assert capsys.readouterr().out==""
+        prompts.write_text("retry")
+        asyncio.run(sh.main(state,prompts,audit=audit))
+        sent=[json.loads(line) for line in requests.read_text().splitlines()]
+        assert sent[1]["session_id"]==first["session_id"]
+        assert sent[1]["environment_context"]==first["environment_context"]
+        assert sent[1]["history"]==first["history"]
+        assert capsys.readouterr().out.strip()=="recovery"
+        assert audit.valid and audit.requests==2 and audit.completed==1 and list(audit)==[76]

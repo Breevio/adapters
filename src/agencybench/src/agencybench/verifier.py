@@ -288,13 +288,17 @@ def load_upstream_module(
     eval_task_path = eval_task_path.resolve()
     if not eval_task_path.is_file():
         raise FileNotFoundError(f"Upstream evaluator missing: {eval_task_path}")
-    _ensure_optional_sii_stubs()
-    spec = importlib.util.spec_from_file_location(module_name, eval_task_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Cannot load module spec from {eval_task_path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = mod
-    spec.loader.exec_module(mod)
+    installed = _ensure_optional_sii_stubs()
+    try:
+        spec = importlib.util.spec_from_file_location(module_name, eval_task_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Cannot load module spec from {eval_task_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = mod
+        spec.loader.exec_module(mod)
+    finally:
+        for name in reversed(installed):
+            sys.modules.pop(name, None)
     if runner_family and runner_family.startswith("backend_"):
         mod.run_command = _restricted_command
     if runner_family == "backend_java_rubric":

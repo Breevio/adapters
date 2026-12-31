@@ -193,11 +193,9 @@ class HarborContainerTransport:
                 if code in (75, 77):
                     self._record(subtask, attempt, code, outcome)
                     raise ApiError(f"SII {outcome} on {subtask}")
-                if not self._continues:
-                    self._record(subtask, attempt, code, outcome)
-                    raise ContextWindowExceededError("SII context limit exceeded")
-                # Same as the six upstream runners: grade any files the turn
-                # already wrote and continue on an empty response, not a trial abort.
+                # A model context failure has no new reply, but any files
+                # are real. The controller applies the native per-scenario
+                # retry/stop rules, including Code/6–7 and MCP/2.
             if code and code != 76 and self._inner_agent == "sii":
                 self._record(subtask, attempt, code, "sii_runner_failure")
                 raise HealthcheckError(f"SII runner failed with exit status {code}")
@@ -209,7 +207,7 @@ class HarborContainerTransport:
                 # Without a classified protocol receipt no model reward can be
                 # attributed to a CLI exit failure (API/auth/launch/stderr).
                 raise ApiError(f"{self._inner_agent} failed with exit status {code}")
-            if code and not self._continues:
+            if code and not self._continues and not (self._inner_agent == "sii" and code == 76):
                 self._record(subtask, attempt, code, "agent_exit")
                 raise AgentOutputError(f"{self._inner_agent} exited with status {code}")
             self._record(subtask, attempt, code, outcome,

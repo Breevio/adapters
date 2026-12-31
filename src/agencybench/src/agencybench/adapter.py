@@ -205,7 +205,7 @@ COPY --from=inner_tools /opt/inner /opt/inner
 ENV PATH="/opt/inner/node_modules/.bin:${PATH}"
 """
         if agent == "sii":
-            runtime += """RUN python3 -m venv /opt/agency-sii && /opt/agency-sii/bin/pip install --no-cache-dir sii-agent-sdk==0.1.5
+            runtime += """RUN python3 -m venv --system-site-packages /opt/agency-sii && /opt/agency-sii/bin/pip install --no-cache-dir sii-agent-sdk==0.1.5
 ENV PATH="/opt/agency-sii/bin:${PATH}"
 RUN command -v sii-bridge && python3 -c 'from sii_agent_sdk.session_state import ConversationTurn'
 """

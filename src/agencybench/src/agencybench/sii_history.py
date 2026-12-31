@@ -14,7 +14,7 @@ from sii_agent_sdk.session_state import ConversationTurn
 class SiiTurnFailure(Exception):
     def __init__(self, code):
         self.code = code
-        super().__init__({75: "provider failure", 76: "context limit", 77: "bridge timeout"}[code])
+        super().__init__({75: "provider failure", 76: "context limit", 77: "bridge timeout", 78: "runner infrastructure failure"}[code])
 
 
 class BridgeAudit(list):
@@ -22,6 +22,7 @@ class BridgeAudit(list):
     def __init__(self):
         super().__init__()
         self.started = self.requests = self.completed = 0
+        self.models = set()
 
     @property
     def valid(self):
@@ -61,7 +62,7 @@ def monitor_bridge():
             try:
                 await super().start()
             except Exception:
-                audit.append(75)
+                audit.append(78)
                 raise
             audit.started += 1
             self.failure = 0
@@ -92,11 +93,12 @@ def monitor_bridge():
         async def send_request(self, method, params):
             if method == "query":
                 audit.requests += 1
+                audit.models.add(self.options.model)
                 self._reset_deadline()
             try:
                 return await super().send_request(method, params)
             except Exception:
-                self.failure = self.failure or 75
+                self.failure = self.failure or 78
                 await self.close()
                 raise
 
@@ -139,22 +141,36 @@ def monitor_bridge():
                         code = str(error.get("code", "")).upper()
                         if code in {"CONTEXT_LENGTH_EXCEEDED", "CONTEXT_WINDOW_EXCEEDED"}:
                             self.failure = self.failure or 76
-                        else:
+                        elif code in {"AUTH_FAILED", "API_ERROR", "RATE_LIMITED", "CONNECTION_ERROR"}:
                             self.failure = self.failure or 75
+                        else:
+                            self.failure = self.failure or 78
                     if kind in {"completed", "error"}:
                         # CLI 0.0.74 exits after query completion, including on the native
                         # persistent-bridge path. Close before exposing completion so
                         # stderr classification cannot lose a race; next query restarts.
-                        await self.close()
+                        try:
+                            await self.close()
+                        except SiiTurnFailure as exc:
+                            if exc.code != 76:
+                                raise
+                            # Both SDK paths must receive the same actual
+                            # completion metadata, even on an explicit context
+                            # failure. The audit still records 76, not success.
+                            # No unobserved session or context is invented.
+                            yield (event if kind == "completed"
+                                   else {"type": "completed",
+                                         "metadata": event.get("metadata") or {}})
+                            return
                         audit.completed += 1
                         yield event
                         return
                     yield event
-                self.failure = self.failure or 75
+                self.failure = self.failure or 78
                 await self.close()
             except Exception:
                 if not self._closed:
-                    self.failure = self.failure or 75
+                    self.failure = self.failure or 78
                     await self.close()
                 raise
 
@@ -169,12 +185,12 @@ def monitor_bridge():
             try:
                 await super().close()
             except Exception:
-                self.failure = self.failure or 75
+                self.failure = self.failure or 78
             finally:
                 try:
                     await asyncio.wait_for(self._diag_task, timeout=2)
                 except asyncio.TimeoutError:
-                    self.failure = self.failure or 75
+                    self.failure = self.failure or 78
                 if self.failure:
                     audit.append(self.failure)
                     raise SiiTurnFailure(self.failure)
@@ -200,7 +216,8 @@ def build_options():
     )
 
 
-async def main(state_path, prompt_path=Path("/tmp/.agencybench_prompt.txt")):
+async def main(state_path, prompt_path=Path("/tmp/.agencybench_prompt.txt"), *, audit):
+    initial_failure_count = len(audit)
     prompt = prompt_path.read_text()
     opts = build_options()
     saved = json.loads(state_path.read_text()) if state_path.exists() else {}
@@ -208,18 +225,13 @@ async def main(state_path, prompt_path=Path("/tmp/.agencybench_prompt.txt")):
     session.state.environment_context = saved.get("environment_context")
     session.append_turns(ConversationTurn(**turn) for turn in saved.get("history", []))
     assistant_text = []
-    context_failure = None
-    try:
-        async for message in session.run(prompt, options=opts):
-            if getattr(message, "role", None) == "assistant":
-                assistant_text.extend(block.text for block in message.content
-                                      if getattr(block, "type", None) == "text" and getattr(block, "text", ""))
-    except SiiTurnFailure as exc:
-        if exc.code != 76:
-            raise
-        # Upstream retains the SDK history for a model context limit even though
-        # the failed turn has no reply. Provider failures still publish nothing.
-        context_failure = exc
+    async for message in session.run(prompt, options=opts):
+        if getattr(message, "role", None) == "assistant":
+            assistant_text.extend(block.text for block in message.content
+                                  if getattr(block, "type", None) == "text" and getattr(block, "text", ""))
+    context_failure = 76 in audit[initial_failure_count:]
+    if not audit.valid:
+        raise SiiTurnFailure(78)
 
     snapshot = {"session_id": session.session_id,
                 "environment_context": session.state.environment_context,
@@ -234,7 +246,7 @@ async def main(state_path, prompt_path=Path("/tmp/.agencybench_prompt.txt")):
         finally:
             temp.unlink(missing_ok=True)
     if context_failure:
-        raise context_failure
+        raise SiiTurnFailure(76)
     if assistant_text:
         print("\n".join(assistant_text))
 
@@ -249,8 +261,8 @@ def run_cli(argv, prompt_path=Path("/tmp/.agencybench_prompt.txt")):
                 raise ValueError("SII timeout and turn limits must be positive")
             validate_auth_config(options.auth_type, options.env)
         elif len(argv) == 1:
-            monitor_bridge()
-            asyncio.run(main(Path(argv[0]), prompt_path))
+            audit = monitor_bridge()
+            asyncio.run(main(Path(argv[0]), prompt_path, audit=audit))
         else:
             raise ValueError("Expected one state path or --check")
         return 0
